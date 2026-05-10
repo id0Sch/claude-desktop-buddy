@@ -113,6 +113,15 @@ static void wake() {
 }
 bool     responseSent = false;
 
+// AskUserQuestion state — parallel to the approval prompt's responseSent /
+// promptArrivedMs. lastQuestionId tracks arrival so we beep+wake exactly
+// once per new question. questionSel is the currently-highlighted option
+// index for the 3+ option scroll path; ignored when nQuestionOptions <= 2.
+char     lastQuestionId[40] = "";
+bool     questionSent = false;
+uint8_t  questionSel = 0;
+uint32_t questionArrivedMs = 0;
+
 static void beep(uint16_t freq, uint16_t dur) {
   if (settings().sound) M5.Speaker.tone(freq, dur);
 }
@@ -601,6 +610,7 @@ static void drawClock() {
 PersonaState derive(const TamaState& s) {
   if (!s.connected)            return P_IDLE;
   if (s.sessionsWaiting > 0)   return P_ATTENTION;
+  if (s.questionId[0])         return P_ATTENTION;   // AskUserQuestion pending
   if (s.recentlyCompleted)     return P_CELEBRATE;
   if (s.sessionsRunning >= 3)  return P_BUSY;
   return P_IDLE;   // connected, 0+ sessions, nothing urgent — hang out
@@ -887,6 +897,84 @@ static void drawApproval() {
   }
 }
 
+// AskUserQuestion screen. Three layouts depending on option count:
+//   0      → "answer in app" only (overflow case, >5 options upstream)
+//   1..2   → A picks opt 0, B picks opt 1 (mirrors approve/deny reflex)
+//   3..5   → B cycles, A picks; hold-A escapes to "answer in app"
+// Layout reuses drawApproval's bottom-area pattern but takes the full
+// screen since the question text needs the room.
+static void drawQuestion() {
+  const Palette& p = characterPalette();
+  spr.fillSprite(p.bg);
+
+  spr.setTextSize(1);
+  spr.setTextColor(p.textDim, p.bg);
+  spr.setCursor(4, 4);
+  uint32_t waited = (millis() - questionArrivedMs) / 1000;
+  if (waited >= 10) spr.setTextColor(HOT, p.bg);
+  spr.printf("answer? %lus", (unsigned long)waited);
+
+  // Question text — wrap to ~21 chars across up to 4 lines.
+  spr.setTextColor(p.text, p.bg);
+  char rows[4][24];
+  uint8_t nRows = wrapInto(tama.questionText, rows, 4, 21);
+  int y = 18;
+  for (uint8_t i = 0; i < nRows; i++) {
+    spr.setCursor(4, y);
+    spr.print(rows[i]);
+    y += 10;
+  }
+
+  // Divider then options
+  y += 4;
+  spr.drawFastHLine(0, y, W, p.textDim);
+  y += 6;
+
+  uint8_t n = tama.nQuestionOptions;
+  if (n == 0) {
+    spr.setTextColor(p.textDim, p.bg);
+    spr.setCursor(4, y);
+    spr.print("(too many options)");
+  } else {
+    bool twoButton = (n <= 2);
+    for (uint8_t i = 0; i < n; i++) {
+      bool highlighted = !twoButton && (i == questionSel);
+      uint16_t fg = highlighted ? p.bg : p.text;
+      uint16_t bg = highlighted ? p.body : p.bg;
+      if (highlighted) spr.fillRect(2, y - 1, W - 4, 11, bg);
+      spr.setTextColor(fg, bg);
+      spr.setCursor(6, y + 1);
+      // Two-button mode: prefix A:/B: so the muscle memory is obvious.
+      if (twoButton) {
+        spr.setTextColor(i == 0 ? GREEN : HOT, p.bg);
+        spr.print(i == 0 ? "A: " : "B: ");
+        spr.setTextColor(p.text, p.bg);
+      }
+      char trimmed[20];
+      strncpy(trimmed, tama.questionOptions[i], sizeof(trimmed) - 1);
+      trimmed[sizeof(trimmed) - 1] = 0;
+      spr.print(trimmed);
+      y += 12;
+    }
+  }
+
+  // Footer: button hints (or "sent..." after responding).
+  spr.setTextColor(p.textDim, p.bg);
+  if (questionSent) {
+    spr.setCursor(4, H - 12);
+    spr.print("sent...");
+  } else if (n == 0) {
+    spr.setCursor(4, H - 12);
+    spr.print("hold A: answer in app");
+  } else if (n <= 2) {
+    spr.setCursor(4, H - 12);
+    spr.print("hold A: answer in app");
+  } else {
+    spr.setCursor(4, H - 12);
+    spr.print("B: cycle  A: pick");
+  }
+}
+
 static void tinyHeart(int x, int y, bool filled, uint16_t col) {
   if (filled) {
     spr.fillCircle(x - 2, y, 2, col);
@@ -1009,6 +1097,7 @@ void drawPet() {
 
 void drawHUD() {
   if (tama.promptId[0]) { drawApproval(); return; }
+  if (tama.questionId[0] && !questionSent) { drawQuestion(); return; }
   const Palette& p = characterPalette();
   const int SHOW = 3, LH = 8, WIDTH = 21;
   const int AREA = SHOW * LH + 4;
@@ -1162,7 +1251,28 @@ void loop() {
     }
   }
 
+  // Question arrival mirrors prompt arrival. Approval still wins if both
+  // are set: drawHUD checks promptId first, and inPrompt below preempts
+  // inQuestion in the button handlers.
+  if (strcmp(tama.questionId, lastQuestionId) != 0) {
+    strncpy(lastQuestionId, tama.questionId, sizeof(lastQuestionId)-1);
+    lastQuestionId[sizeof(lastQuestionId)-1] = 0;
+    questionSent = false;
+    questionSel = 0;
+    if (tama.questionId[0]) {
+      questionArrivedMs = millis();
+      wake();
+      beep(1500, 80);   // slightly higher chirp than approval
+      displayMode = DISP_NORMAL;
+      menuOpen = settingsOpen = resetOpen = false;
+      applyDisplayMode();
+      characterInvalidate();
+      if (buddyMode) buddyInvalidate();
+    }
+  }
+
   bool inPrompt = tama.promptId[0] && !responseSent;
+  bool inQuestion = !inPrompt && tama.questionId[0] && !questionSent;
 
   // Button-press wake. Track which button woke the screen so its full
   // press cycle (including long-press) is swallowed — you don't want
@@ -1189,7 +1299,17 @@ void loop() {
   if (M5.BtnA.pressedFor(600) && !btnALong && !swallowBtnA) {
     btnALong = true;
     beep(800, 60);
-    if (resetOpen) { resetOpen = false; }
+    if (inQuestion) {
+      // Hold A on a question = "answer in app" escape hatch. We send
+      // both reply shapes; whichever the desktop recognizes wins.
+      char cmd[120];
+      snprintf(cmd, sizeof(cmd), "{\"cmd\":\"question\",\"id\":\"%s\",\"choice\":-1}", tama.questionId);
+      sendCmd(cmd);
+      snprintf(cmd, sizeof(cmd), "{\"cmd\":\"permission\",\"id\":\"%s\",\"decision\":\"defer\"}", tama.questionId);
+      sendCmd(cmd);
+      questionSent = true;
+    }
+    else if (resetOpen) { resetOpen = false; }
     else if (settingsOpen) { settingsOpen = false; characterInvalidate(); }
     else {
       menuOpen = !menuOpen;
@@ -1209,6 +1329,29 @@ void loop() {
         statsOnApproval(tookS);
         beep(2400, 60);
         if (tookS < 5) triggerOneShot(P_HEART, 2000);
+      } else if (inQuestion) {
+        // 2-button mode (n<=2): A picks option 0. 3+ mode: A confirms
+        // whatever B has cycled to. n==0 is the overflow case — A here
+        // is a no-op since hold-A is the only valid input.
+        uint8_t n = tama.nQuestionOptions;
+        if (n >= 1) {
+          int8_t choice = (n <= 2) ? 0 : (int8_t)questionSel;
+          // The desktop currently routes AskUserQuestion through the
+          // permission-prompt path. Try every reply shape we suspect it
+          // might accept: the dedicated cmd:"question", a permission
+          // with extra `choice`/`answer` fields, and a permission whose
+          // `decision` is the option label string. Whichever the desktop
+          // recognizes wins; the others should be ignored.
+          char cmd[200];
+          snprintf(cmd, sizeof(cmd), "{\"cmd\":\"question\",\"id\":\"%s\",\"choice\":%d,\"answer\":\"%.40s\"}",
+                   tama.questionId, choice, tama.questionOptions[choice]);
+          sendCmd(cmd);
+          snprintf(cmd, sizeof(cmd), "{\"cmd\":\"permission\",\"id\":\"%s\",\"decision\":\"%.40s\",\"choice\":%d,\"answer\":\"%.40s\"}",
+                   tama.questionId, tama.questionOptions[choice], choice, tama.questionOptions[choice]);
+          sendCmd(cmd);
+          questionSent = true;
+          beep(2400, 60);
+        }
       } else if (resetOpen) {
         beep(1800, 30);
         resetSel = (resetSel + 1) % RESET_N;
@@ -1240,6 +1383,24 @@ void loop() {
       responseSent = true;
       statsOnDenial();
       beep(600, 60);
+    } else if (inQuestion) {
+      // 2-button mode (n==2): B picks option 1. 3+ mode: B cycles
+      // selection. n==0/1: B is a no-op.
+      uint8_t n = tama.nQuestionOptions;
+      if (n == 2) {
+        char cmd[200];
+        snprintf(cmd, sizeof(cmd), "{\"cmd\":\"question\",\"id\":\"%s\",\"choice\":1,\"answer\":\"%.40s\"}",
+                 tama.questionId, tama.questionOptions[1]);
+        sendCmd(cmd);
+        snprintf(cmd, sizeof(cmd), "{\"cmd\":\"permission\",\"id\":\"%s\",\"decision\":\"%.40s\",\"choice\":1,\"answer\":\"%.40s\"}",
+                 tama.questionId, tama.questionOptions[1], tama.questionOptions[1]);
+        sendCmd(cmd);
+        questionSent = true;
+        beep(2400, 60);
+      } else if (n >= 3) {
+        questionSel = (questionSel + 1) % n;
+        beep(1800, 30);
+      }
     } else if (resetOpen) {
       beep(2400, 30);
       applyReset(resetSel);
@@ -1272,7 +1433,7 @@ void loop() {
   // Show the clock when nothing is happening — bridge heartbeat alone
   // doesn't count as activity (it's the only way to get the RTC synced).
   bool clocking = displayMode == DISP_NORMAL
-               && !menuOpen && !settingsOpen && !resetOpen && !inPrompt
+               && !menuOpen && !settingsOpen && !resetOpen && !inPrompt && !inQuestion
                && tama.sessionsRunning == 0 && tama.sessionsWaiting == 0
                && rtcLooksValid() && _onUsb;
   if (clocking) clockUpdateOrient();
@@ -1358,7 +1519,7 @@ void loop() {
   // Exit needs sustained not-down so IMU noise at the threshold doesn't
   // bounce brightness between 8 and full every few frames.
   static int8_t faceDownFrames = 0;
-  if (!inPrompt) {
+  if (!inPrompt && !inQuestion) {
     bool down = isFaceDown();
     if (down)       { if (faceDownFrames < 20) faceDownFrames++; }
     else            { if (faceDownFrames > -10) faceDownFrames--; }
@@ -1379,7 +1540,7 @@ void loop() {
   // millis() not the cached `now`: wake() runs after `now` is captured,
   // so now - lastInteractMs underflows when a button is held → flicker.
   // No auto-off on USB power — clock face wants to stay visible while charging.
-  if (!screenOff && !inPrompt && !_onUsb
+  if (!screenOff && !inPrompt && !inQuestion && !_onUsb
       && millis() - lastInteractMs > SCREEN_OFF_MS) {
     M5.Lcd.sleep();
     screenOff = true;

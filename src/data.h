@@ -19,7 +19,15 @@ struct TamaState {
   char     promptId[40];     // pending permission request ID; empty = no prompt
   char     promptTool[20];
   char     promptHint[44];
+  // AskUserQuestion: a multi-choice question from the desktop. nQuestionOptions
+  // == 0 with non-empty questionId means "too many options, answer in app only".
+  char     questionId[40];
+  char     questionText[120];
+  char     questionOptions[5][32];
+  uint8_t  nQuestionOptions;
 };
+
+static const uint8_t QUESTION_MAX_OPTIONS = 5;
 
 // ---------------------------------------------------------------------------
 // Three modes, checked in priority order:
@@ -67,10 +75,65 @@ inline const char* dataScenarioName() {
 static bool _rtcValid = false;
 inline bool dataRtcValid() { return _rtcValid; }
 
+// Cache of the most recent AskUserQuestion tool_use, captured from
+// evt:turn events. The desktop sends the heartbeat's `prompt` with
+// tool="AskUserQuestion" and an empty hint — the actual question text and
+// options live in the preceding turn event. We stash them here and join
+// them when the matching prompt arrives.
+struct _AskCache {
+  bool    valid;
+  char    toolUseId[40];
+  char    text[120];
+  char    options[QUESTION_MAX_OPTIONS][32];
+  uint8_t nOptions;
+};
+static _AskCache _askCache = {};
+
 static void _applyJson(const char* line, TamaState* out) {
   JsonDocument doc;
   if (deserializeJson(doc, line)) return;
   if (xferCommand(doc)) { _lastLiveMs = millis(); return; }
+
+  // evt:turn events carry the SDK content array. Scan tool_use blocks for
+  // AskUserQuestion and cache the latest one so a subsequent
+  // prompt:{tool:"AskUserQuestion"} can be rendered as a real question.
+  const char* evt = doc["evt"];
+  if (evt && strcmp(evt, "turn") == 0) {
+    JsonArray content = doc["content"];
+    if (!content.isNull()) {
+      for (JsonVariant block : content) {
+        const char* btype = block["type"];
+        const char* bname = block["name"];
+        if (btype && strcmp(btype, "tool_use") == 0 && bname && strcmp(bname, "AskUserQuestion") == 0) {
+          const char* tuid = block["id"];
+          JsonArray qs = block["input"]["questions"];
+          if (!qs.isNull() && qs.size() >= 1) {
+            JsonObject q0 = qs[0];
+            const char* qtext = q0["question"];
+            JsonArray opts = q0["options"];
+            _askCache.valid = true;
+            strncpy(_askCache.toolUseId, tuid ? tuid : "", sizeof(_askCache.toolUseId)-1);
+            _askCache.toolUseId[sizeof(_askCache.toolUseId)-1] = 0;
+            strncpy(_askCache.text, qtext ? qtext : "", sizeof(_askCache.text)-1);
+            _askCache.text[sizeof(_askCache.text)-1] = 0;
+            uint8_t n = 0;
+            if (!opts.isNull()) {
+              for (JsonVariant o : opts) {
+                if (n >= QUESTION_MAX_OPTIONS) { n = 0; break; }   // overflow → "answer in app"
+                const char* lbl = o["label"];
+                strncpy(_askCache.options[n], lbl ? lbl : "", sizeof(_askCache.options[n])-1);
+                _askCache.options[n][sizeof(_askCache.options[n])-1] = 0;
+                n++;
+              }
+            }
+            _askCache.nOptions = n;
+          }
+        }
+      }
+    }
+    _lastLiveMs = millis();
+    return;
+  }
 
   // Bridge sends {"time":[epoch_sec, tz_offset_sec]}; gmtime_r on the
   // adjusted epoch yields local components including weekday.
@@ -109,11 +172,74 @@ static void _applyJson(const char* line, TamaState* out) {
   JsonObject pr = doc["prompt"];
   if (!pr.isNull()) {
     const char* pid = pr["id"]; const char* pt = pr["tool"]; const char* ph = pr["hint"];
-    strncpy(out->promptId,   pid ? pid : "", sizeof(out->promptId)-1);   out->promptId[sizeof(out->promptId)-1]=0;
-    strncpy(out->promptTool, pt  ? pt  : "", sizeof(out->promptTool)-1); out->promptTool[sizeof(out->promptTool)-1]=0;
-    strncpy(out->promptHint, ph  ? ph  : "", sizeof(out->promptHint)-1); out->promptHint[sizeof(out->promptHint)-1]=0;
+    // AskUserQuestion arrives as a `prompt` (so the desktop's existing
+    // permission-prompt machinery owns the lifecycle) but with empty hint
+    // and tool="AskUserQuestion". Promote it to the question UI using
+    // the cached tool_use content from the preceding evt:turn.
+    bool isAskQuestion = pt && strcmp(pt, "AskUserQuestion") == 0;
+    bool sameAsActiveQuestion = isAskQuestion && pid && out->questionId[0]
+                              && strcmp(pid, out->questionId) == 0;
+    if (isAskQuestion && _askCache.valid) {
+      strncpy(out->questionId, pid ? pid : "", sizeof(out->questionId)-1);
+      out->questionId[sizeof(out->questionId)-1] = 0;
+      strncpy(out->questionText, _askCache.text, sizeof(out->questionText)-1);
+      out->questionText[sizeof(out->questionText)-1] = 0;
+      for (uint8_t i = 0; i < _askCache.nOptions; i++) {
+        strncpy(out->questionOptions[i], _askCache.options[i], sizeof(out->questionOptions[i])-1);
+        out->questionOptions[i][sizeof(out->questionOptions[i])-1] = 0;
+      }
+      out->nQuestionOptions = _askCache.nOptions;
+      // Clear approval-prompt fields so drawHUD picks the question screen.
+      out->promptId[0] = 0; out->promptTool[0] = 0; out->promptHint[0] = 0;
+      // Cache has now been bound to a prompt. Invalidate so the next
+      // AskUserQuestion has to set its own fresh cache via evt:turn — a
+      // stale cache must never be joined to a different prompt id.
+      _askCache.valid = false;
+    } else if (sameAsActiveQuestion) {
+      // Repeated heartbeat for a question we already promoted on a
+      // previous tick. Keep the question UI; clear approval fields.
+      out->promptId[0] = 0; out->promptTool[0] = 0; out->promptHint[0] = 0;
+    } else {
+      strncpy(out->promptId,   pid ? pid : "", sizeof(out->promptId)-1);   out->promptId[sizeof(out->promptId)-1]=0;
+      strncpy(out->promptTool, pt  ? pt  : "", sizeof(out->promptTool)-1); out->promptTool[sizeof(out->promptTool)-1]=0;
+      strncpy(out->promptHint, ph  ? ph  : "", sizeof(out->promptHint)-1); out->promptHint[sizeof(out->promptHint)-1]=0;
+      // If we got an AskUserQuestion prompt without a cache (turn event
+      // arrived too late, was >4KB, or got dropped) — the firmware has
+      // no question content to show. Fall back to the approval UI; the
+      // user can still answer in-app.
+    }
   } else {
     out->promptId[0] = 0; out->promptTool[0] = 0; out->promptHint[0] = 0;
+    // No prompt → the AskUserQuestion (if any) is over. Clear question
+    // state. We do NOT clear _askCache here — the cache is set by an
+    // evt:turn that arrives BEFORE the matching prompt heartbeat, and
+    // unrelated heartbeats without prompts can interleave between the
+    // two. Cache is invalidated when joined to a prompt or replaced by a
+    // newer turn event.
+    out->questionId[0] = 0; out->questionText[0] = 0; out->nQuestionOptions = 0;
+  }
+
+  // Top-level `question` object: an alternate desktop protocol shape we
+  // also accept (cleaner than AskUserQuestion-via-prompt, but no current
+  // desktop sends it). Wins over the prompt-path if both somehow appear.
+  JsonObject qu = doc["question"];
+  if (!qu.isNull()) {
+    const char* qid = qu["id"];
+    const char* qtx = qu["text"];
+    strncpy(out->questionId,   qid ? qid : "", sizeof(out->questionId)-1);   out->questionId[sizeof(out->questionId)-1]=0;
+    strncpy(out->questionText, qtx ? qtx : "", sizeof(out->questionText)-1); out->questionText[sizeof(out->questionText)-1]=0;
+    JsonArray opts = qu["options"];
+    uint8_t n = 0;
+    if (!opts.isNull() && opts.size() <= QUESTION_MAX_OPTIONS) {
+      for (JsonVariant v : opts) {
+        if (n >= QUESTION_MAX_OPTIONS) break;
+        const char* s = v.as<const char*>();
+        strncpy(out->questionOptions[n], s ? s : "", sizeof(out->questionOptions[n])-1);
+        out->questionOptions[n][sizeof(out->questionOptions[n])-1] = 0;
+        n++;
+      }
+    }
+    out->nQuestionOptions = n;
   }
   out->lastUpdated = millis();
   _lastLiveMs = millis();
@@ -171,6 +297,7 @@ inline void dataPoll(TamaState* out) {
   if (!out->connected) {
     out->sessionsTotal=0; out->sessionsRunning=0; out->sessionsWaiting=0;
     out->recentlyCompleted=false; out->lastUpdated=now;
+    out->questionId[0] = 0; out->questionText[0] = 0; out->nQuestionOptions = 0;
     strncpy(out->msg, "No Claude connected", sizeof(out->msg)-1);
     out->msg[sizeof(out->msg)-1]=0;
   }

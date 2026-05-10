@@ -55,6 +55,11 @@ a keepalive every 10 seconds:
     "id": "req_abc123",
     "tool": "Bash",
     "hint": "rm -rf /tmp/foo"
+  },
+  "question": {
+    "id": "q_abc123",
+    "text": "Which deploy target?",
+    "options": ["staging", "prod", "skip"]
   }
 }
 ```
@@ -69,6 +74,7 @@ a keepalive every 10 seconds:
 | `tokens`       | Cumulative output tokens since the desktop app started                            |
 | `tokens_today` | Output tokens since local midnight (persisted, survives restart)                  |
 | `prompt`       | Only present when a permission decision is needed. The `id` is what you echo back |
+| `question`     | Only present when an `AskUserQuestion` is pending. `options` is capped at 5; if you have more, omit `options` (or send an empty array) — the device will only offer "answer in app" |
 
 A few useful derived signals: `running > 0` means at least one session is
 actively generating, `waiting > 0` means a permission prompt is blocking,
@@ -104,6 +110,24 @@ When `prompt` is present, your device can return a response. Send one of:
 
 The `id` must match `prompt.id` exactly. The desktop forwards this to the
 session manager: `"once"` approves the tool call, `"deny"` rejects it.
+
+## Question answers
+
+When `question` is present, your device can return a choice:
+
+```json
+{"cmd":"question","id":"q_abc123","choice":0}
+{"cmd":"question","id":"q_abc123","choice":-1}
+```
+
+`choice` is the zero-based index into `options`. `-1` means "answer in
+app" — the desktop should refocus its own input UI so the user can type
+a free-text reply or pick from the full list. The `id` must match
+`question.id` exactly.
+
+Both approval and question can be present in the same heartbeat; if so,
+the device prioritizes approval and holds the question until the
+approval is answered.
 
 ## One-shot on connect
 
